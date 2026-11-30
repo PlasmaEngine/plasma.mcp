@@ -1,6 +1,10 @@
 # Plasma MCP
 
-A package for the Plasma engine, published as `plasma.mcp`.
+A package for the Plasma engine, published as `plasma.mcp`. It runs an MCP server inside the Plasma
+editor so that AI assistants such as Claude Code, Cursor or VS Code can work in the editor directly.
+
+**To install it and connect a client, see the [user guide](Docs/UsingPlasmaMcp.md).** The rest of
+this page covers building and publishing the package.
 
 ## Layout
 
