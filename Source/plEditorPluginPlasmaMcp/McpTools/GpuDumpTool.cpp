@@ -123,7 +123,7 @@ namespace
     text.SetCountUninitialized(static_cast<plUInt32>(file.Read(text.GetData(), text.GetCount())));
 
     // a cut through a multi-byte character drops it
-    while (!text.IsEmpty() && !plUnicodeUtils::IsValidUtf8(text.GetData(), text.GetData() + text.GetCount()))
+    while (!text.IsEmpty() && !plUnicodeUtils::ValidateUtf8(text.GetData(), text.GetData() + text.GetCount()))
       text.PopBack();
 
     out_sText.Clear();
@@ -210,7 +210,7 @@ namespace
       decoded.PushBack(*szChar);
     }
 
-    if (decoded.IsEmpty() || !plUnicodeUtils::IsValidUtf8(decoded.GetData(), decoded.GetData() + decoded.GetCount()))
+    if (decoded.IsEmpty() || !plUnicodeUtils::ValidateUtf8(decoded.GetData(), decoded.GetData() + decoded.GetCount()))
       return {};
 
     plStringBuilder sDecoded;
