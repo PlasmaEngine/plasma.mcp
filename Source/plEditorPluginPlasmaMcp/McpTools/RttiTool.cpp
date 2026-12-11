@@ -487,8 +487,7 @@ void plMcpRttiTool::ExecuteTypeInfo(const plVariantDictionary& arguments, plMcpT
   // tells the agent whether calling rtti_type_properties is worth it.
   writer.AddVariableUInt32("numOwnProperties", pType->GetProperties().GetCount());
 
-  plDynamicArray<const plAbstractProperty*> allProps;
-  pType->GetAllProperties(allProps);
+  const auto allProps = pType->GetAllProperties();
   writer.AddVariableUInt32("numAllProperties", allProps.GetCount());
 
   writer.BeginArray("functions");
@@ -524,17 +523,7 @@ void plMcpRttiTool::ExecuteTypeProperties(const plVariantDictionary& arguments, 
     return;
   }
 
-  plDynamicArray<const plAbstractProperty*> properties;
-
-  if (bRecursive)
-  {
-    // walks the base types as well, which is exactly what the argument asks for
-    pType->GetAllProperties(properties);
-  }
-  else
-  {
-    properties = pType->GetProperties();
-  }
+  const plArrayPtr<const plAbstractProperty* const> properties = bRecursive ? pType->GetAllProperties() : pType->GetProperties();
 
   plMcpJsonWriter writer;
   writer.BeginObject();

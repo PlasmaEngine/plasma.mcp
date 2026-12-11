@@ -955,8 +955,7 @@ void plMcpObjectTool::ExecuteReadProperties(const plVariantDictionary& arguments
   // *direct* properties: 'direct' means 'not recursing into sub objects', not 'declared on this exact
   // type'. An asset's settings routinely come partly from a base class, and a caller asking what it
   // can change on this object does not care which class declared what.
-  plDynamicArray<const plAbstractProperty*> allProperties;
-  pType->GetAllProperties(allProperties);
+  const auto allProperties = pType->GetAllProperties();
 
   for (const plAbstractProperty* pProp : allProperties)
   {
