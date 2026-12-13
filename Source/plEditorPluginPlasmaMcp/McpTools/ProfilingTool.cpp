@@ -7,7 +7,7 @@
 #include <Foundation/IO/FileSystem/FileSystem.h>
 #include <Foundation/IO/OSFile.h>
 #include <Foundation/Memory/MemoryTracker.h>
-#include <Foundation/Profiling/ProfilingUtils.h>
+#include <Foundation/Profiling/Profiling.h>
 #include <Foundation/Time/Timestamp.h>
 
 #include <Core/Console/CommandInterpreter.h>
@@ -233,17 +233,14 @@ void plMcpProfilingTool::GetSupportedTools(plDynamicArray<plMcpToolDesc>& out_to
 
   plMcpToolDesc& capture = out_tools.ExpandAndGetRef();
   capture.m_sName = "engine_profile_capture";
-  capture.m_sDescription = "Captures profiling data from the engine process and the editor process, merges both into one "
-                           "Chrome-trace JSON file and returns its absolute path. The capture is retrospective: the profiling "
-                           "system keeps a ring buffer of the most recent frames, so the file describes what just happened - "
-                           "reproduce the slow thing first, then call this. Analyze the file offline with a script (top scopes "
-                           "by total and self duration, per-thread frame breakdown) instead of reading it whole - captures are "
-                           "commonly tens of megabytes, and 'fileSizeBytes' in the result says how big this one is. Format: "
-                           "Chrome trace events as 'B'/'E' begin/end pairs with 'ts' in microseconds, 'pid' telling editor "
-                           "from engine, one 'tid' per thread, GPU scopes included; a human can open it in ui.perfetto.dev. Blocks for several "
-                           "seconds, up to twenty. Each call writes a new timestamped file in the project's appdata; nothing "
-                           "cleans them up.";
-  capture.m_sInputSchema = R"({"type":"object","properties":{}})";
+  capture.m_sDescription = "Starts or stops a Plasma Profiler capture in this editor process and the engine process. Call with "
+                           "action 'start', reproduce what you want to measure, then call with action 'stop': each process writes "
+                           "its own .plprof file under the project's appdata Profiling folder, and the stop result returns both "
+                           "absolute paths and sizes. Analyze them with 'plasmaprof digest <file>' (top scopes, frame times) or "
+                           "'plasmaprof export-chrome <file> <out.json>' rather than reading them; a human opens them in the Plasma "
+                           "Profiler viewer. Each start writes new timestamped files; nothing cleans them up. Blocks up to twenty "
+                           "seconds for the engine's answer.";
+  capture.m_sInputSchema = R"({"type":"object","properties":{"action":{"type":"string","enum":["start","stop"],"description":"start begins recording in both processes; stop ends it and returns the files."}},"required":["action"]})";
 
   plMcpToolDesc& cvarList = out_tools.ExpandAndGetRef();
   cvarList.m_sName = "engine_cvar_list";
@@ -480,104 +477,121 @@ void plMcpProfilingTool::ExecuteMemory(const plVariantDictionary& arguments, plM
 
 void plMcpProfilingTool::ExecuteProfileCapture(const plVariantDictionary& arguments, plMcpToolResult& out_result)
 {
-  plEditorEngineProcessConnection* pConnection = GetEngineConnection(out_result);
-  if (pConnection == nullptr)
+  const plStringView sAction = plMcpJson::GetString(arguments, "action");
+  const bool bStart = sAction == "start";
+  if (!bStart && sAction != "stop")
+  {
+    out_result.SetError("'action' must be 'start' or 'stop'.");
     return;
+  }
 
-  const char* szEngineFile = ":appdata/profilingEngine.json";
-  const char* szEditorFile = ":appdata/profilingEditor.json";
+  const bool bEditorCapturing = !plProfilingSystem::GetCaptureFile().IsEmpty();
+  if (bStart && bEditorCapturing)
+  {
+    plStringBuilder sError;
+    sError.SetFormat("A capture is already running into '{}'. Call again with action 'stop' first.", plProfilingSystem::GetCaptureFile());
+    out_result.SetError(sError);
+    return;
+  }
 
-  // The engine is told first so both processes capture the same moment; its answer is awaited below.
+  if (!bStart && !bEditorCapturing)
+  {
+    out_result.SetError("No capture is running. Call with action 'start' first.");
+    return;
+  }
+
+  plStringBuilder sEditorFile;
+  plStringBuilder sEngineFile;
+
+  if (bStart)
+  {
+    const plDateTime dt = plDateTime::MakeFromTimestamp(plTimestamp::CurrentTimestamp());
+    plStringBuilder sStamp;
+    sStamp.SetFormat("{0}-{1}-{2}_{3}-{4}-{5}", dt.GetYear(), plArgU(dt.GetMonth(), 2, true), plArgU(dt.GetDay(), 2, true), plArgU(dt.GetHour(), 2, true), plArgU(dt.GetMinute(), 2, true), plArgU(dt.GetSecond(), 2, true));
+
+    plStringBuilder sDir;
+    if (plFileSystem::ResolvePath(":appdata/Profiling", &sDir, nullptr).Failed() || plOSFile::CreateDirectoryStructure(sDir).Failed())
+    {
+      out_result.SetError("Could not create the capture folder ':appdata/Profiling'.");
+      return;
+    }
+
+    // Timestamped so that consecutive captures never overwrite each other.
+    sEditorFile.SetFormat("{0}/McpEditor_{1}.plprof", sDir, sStamp);
+    sEngineFile.SetFormat("{0}/McpEngine_{1}.plprof", sDir, sStamp);
+
+    if (plProfilingSystem::StartCapture(sEditorFile).Failed())
+    {
+      plStringBuilder sError;
+      sError.SetFormat("Starting the editor capture '{}' failed. log_read will have the reason.", sEditorFile);
+      out_result.SetError(sError);
+      return;
+    }
+  }
+  else
+  {
+    sEditorFile = plProfilingSystem::GetCaptureFile();
+    plProfilingSystem::StopCapture().IgnoreResult();
+  }
+
+  // The engine process starts or stops its own capture: a payload path starts one there, an empty payload stops the running one.
+  plStringBuilder sEngineResult;
+  plEditorEngineProcessConnection* pConnection = plEditorEngineProcessConnection::GetSingleton();
+  const bool bEngineRunning = pConnection != nullptr && pConnection->IsEngineSetup() && !pConnection->IsProcessCrashed();
+  if (bEngineRunning)
   {
     plSimpleConfigMsgToEngine msg;
-    msg.m_sWhatToDo = "SaveProfiling";
-    msg.m_sPayload = szEngineFile;
+    msg.m_sWhatToDo = "ProfilingCapture";
+    msg.m_sPayload = bStart ? sEngineFile.GetView() : plStringView();
 
-    if (!pConnection->SendMessage(&msg))
+    if (pConnection->SendMessage(&msg))
     {
-      out_result.SetError("Sending to the engine process failed. Call engine_status to see what state it is in.");
-      return;
+      auto callback = [&](plProcessMessage* pMsg) -> bool
+      {
+        auto* pResponse = plDynamicCast<plSaveProfilingResponseToEditor*>(pMsg);
+        if (pResponse == nullptr)
+          return false;
+
+        sEngineResult = pResponse->m_sProfilingFile;
+        return true;
+      };
+      plProcessCommunicationChannel::WaitForMessageCallback cb = callback;
+      pConnection->WaitForMessage(plGetStaticRTTI<plSaveProfilingResponseToEditor>(), plTime::MakeFromSeconds(20), &cb).IgnoreResult();
     }
-  }
-
-  if (plProfilingUtils::SaveProfilingCapture(szEditorFile).Failed())
-  {
-    out_result.SetError("Saving the editor process' own profiling capture failed. log_read will have the reason.");
-    return;
-  }
-
-  plStringBuilder sEngineFileAbs;
-  {
-    auto callback = [&](plProcessMessage* pMsg) -> bool
-    {
-      auto* pResponse = plDynamicCast<plSaveProfilingResponseToEditor*>(pMsg);
-      if (pResponse == nullptr)
-        return false;
-
-      sEngineFileAbs = pResponse->m_sProfilingFile;
-      return true;
-    };
-    plProcessCommunicationChannel::WaitForMessageCallback cb = callback;
-
-    if (pConnection->WaitForMessage(plGetStaticRTTI<plSaveProfilingResponseToEditor>(), plTime::MakeFromSeconds(20), &cb).Failed())
-    {
-      out_result.SetError("The engine process did not report its capture within 20 seconds. engine_status tells whether it "
-                          "crashed; if it is merely grinding, wait a moment and call again.");
-      return;
-    }
-
-    if (sEngineFileAbs.IsEmpty())
-    {
-      out_result.SetError("The engine process failed to write its profiling capture. Its log file has the reason - app_info "
-                          "names the engine log file pattern.");
-      return;
-    }
-  }
-
-  // Timestamped so that consecutive captures never overwrite each other.
-  plStringBuilder sMergedFile;
-  const plDateTime dt = plDateTime::MakeFromTimestamp(plTimestamp::CurrentTimestamp());
-  sMergedFile.AppendFormat(":appdata/profilingMcp_{0}-{1}-{2}_{3}-{4}-{5}-{6}.json", dt.GetYear(), plArgU(dt.GetMonth(), 2, true),
-    plArgU(dt.GetDay(), 2, true), plArgU(dt.GetHour(), 2, true), plArgU(dt.GetMinute(), 2, true), plArgU(dt.GetSecond(), 2, true),
-    plArgU(dt.GetMicroseconds() / 1000, 3, true));
-
-  if (plProfilingUtils::MergeProfilingCaptures(sEngineFileAbs, szEditorFile, sMergedFile).Failed())
-  {
-    out_result.SetError("Merging the editor and engine captures failed. log_read will have the reason; the unmerged engine "
-                        "capture may still be usable and is named in this message's engineFile if it resolved.");
-    return;
-  }
-
-  plStringBuilder sMergedAbs;
-  if (plFileSystem::ResolvePath(sMergedFile, &sMergedAbs, nullptr).Failed())
-  {
-    out_result.SetError("The merged capture was written but its absolute path did not resolve, which should not happen.");
-    return;
   }
 
   plMcpJsonWriter writer;
   writer.BeginObject();
-  writer.AddVariableString("mergedFile", sMergedAbs);
+  writer.AddVariableString("state", bStart ? "capturing" : "stopped");
+  writer.AddVariableString("editorFile", sEditorFile);
 
-  plFileStats fileStats;
-  if (plOSFile::GetFileStats(sMergedAbs, fileStats).Succeeded())
+  if (!sEngineResult.IsEmpty())
   {
-    writer.AddVariableUInt64("fileSizeBytes", fileStats.m_uiFileSize);
+    writer.AddVariableString("engineFile", sEngineResult);
+  }
+  else
+  {
+    writer.AddVariableString("engineFile", "");
+    writer.AddVariableString("engineNote", bEngineRunning ? "The engine process did not report a capture file. engine_status tells whether it crashed; its log has the reason."
+                                                          : "The engine process is not running, so only the editor process was captured.");
   }
 
-  writer.AddVariableString("engineFile", sEngineFileAbs);
-
-  plStringBuilder sEditorFileAbs;
-  if (plFileSystem::ResolvePath(szEditorFile, &sEditorFileAbs, nullptr).Succeeded())
+  if (bStart)
   {
-    writer.AddVariableString("editorFile", sEditorFileAbs);
+    writer.AddVariableString("hint", "Both processes are now recording. Reproduce what you want to measure, then call this again with action 'stop'.");
   }
+  else
+  {
+    plFileStats fileStats;
+    if (plOSFile::GetFileStats(sEditorFile, fileStats).Succeeded())
+      writer.AddVariableUInt64("editorFileSizeBytes", fileStats.m_uiFileSize);
+    if (!sEngineResult.IsEmpty() && plOSFile::GetFileStats(sEngineResult, fileStats).Succeeded())
+      writer.AddVariableUInt64("engineFileSizeBytes", fileStats.m_uiFileSize);
 
-  writer.AddVariableString("hint", "Chrome trace event format with 'B'/'E' begin/end pairs ('ts' in microseconds; pair them "
-                                   "per pid+tid on a stack to get durations). 'pid' tells editor from engine, process_name "
-                                   "metadata events name them, one 'tid' per thread. Analyze with a script rather than reading "
-                                   "the file whole. The capture covers the most recent frames only (ring buffer), ending at "
-                                   "this call.");
+    writer.AddVariableString("hint", "Plasma Profiler .plprof captures, one per process. Open them in the Plasma Profiler viewer, or analyze them "
+                                     "with the profiler's command-line tool: 'plasmaprof digest <file>' summarizes the top scopes and frame "
+                                     "times, 'plasmaprof export-chrome <file> <out.json>' converts to Chrome trace JSON for a script.");
+  }
 
   writer.EndObject();
   out_result.m_sText = writer.GetResult();
