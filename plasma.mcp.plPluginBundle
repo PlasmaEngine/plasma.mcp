@@ -2,8 +2,8 @@ PluginInfo
 {
 	string %DisplayName{"Plasma MCP"}
 	string %Category{"Uncatagorized"}
-	string %MinEngineVersion{"0.14.1"}
-	string %MaxEngineVersion{"0.14.1"}
+	string %MinEngineVersion{"0.14.5"}
+	string %MaxEngineVersion{"0.14.5"}
 	string %Icon{""}
 	string %Banner{""}
 	string %Description{"Plasma MCP."}
