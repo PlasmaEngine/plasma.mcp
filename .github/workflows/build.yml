@@ -1,32 +1,38 @@
-# Builds plasma.mcp on every push, and leaves the packed .plpkg as a workflow artifact.
+# Builds plasma.mcp on main and on pull requests to it, and leaves the packed .plpkg as a workflow artifact.
 #
 # This is the same work the release workflow does, minus the release, so a broken build is found on
 # the commit that broke it rather than on the tag that was meant to ship it.
 #
-# The SDK comes from a repository variable - see Tools/Get-PlasmaSdk.ps1 for the three ways to point
-# at one. Without any of them set, this workflow fails with instructions.
+# Currently disabled: the job is skipped until the engine SDK is public. After that the SDK comes from
+# a repository variable - see Tools/Get-PlasmaSdk.ps1 for the ways to point at one.
 
 name: Build
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
+    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
     name: Windows x64 Development
-    runs-on: ${{ vars.PLASMA_RUNNER || 'windows-latest' }}
+    # Disabled until the engine SDK is public: package repositories must not reach a private one.
+    # Enabling this takes a code change on purpose; no variable, secret or manual run can do it.
+    if: ${{ false }}
+    runs-on: windows-latest
 
     env:
       PLASMA_SDK_ROOT: ${{ vars.PLASMA_SDK_ROOT }}
       PLASMA_SDK_REPO: ${{ vars.PLASMA_SDK_REPO }}
       PLASMA_SDK_TAG: ${{ vars.PLASMA_SDK_TAG }}
       PLASMA_SDK_URL: ${{ vars.PLASMA_SDK_URL }}
-      # Reading an SDK release from a private repository needs a token that can see it; the
-      # workflow's own token only ever reaches this repository.
-      GH_TOKEN: ${{ secrets.PLASMA_SDK_TOKEN || secrets.GITHUB_TOKEN }}
+      # The workflow's own token only reaches this repository and public ones, which is all it may.
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
       - uses: actions/checkout@v4
